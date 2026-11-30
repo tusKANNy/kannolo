@@ -69,7 +69,7 @@ use super::any_index::{
     Accepts, AnyIndex, AnyRescorer, Rescorer, SingleStage, TwoStage, read_payload,
 };
 use super::config::{
-    CentroidIndexConfig, EncoderConfig, EncodingConfig, GraphKind, IndexConfig,
+    CentroidIndexConfig, EncoderConfig, EncodingConfig, FirstStageConfig, GraphKind, IndexConfig,
     IndexStructureConfig, Representation, RerankConfig, StageConfig, TransformConfig,
 };
 #[cfg(feature = "multivec")]
@@ -1525,22 +1525,32 @@ fn residual_of(original: Input<'_>, first: &StageConfig) -> PyResult<OwnedInput>
 /// `data[0]` is the first stage's input; `data[i]` (`i >= 1`) the input of rescoring stage `i`,
 /// or `None` to rescore the first stage's (untransformed) input.
 pub(crate) fn build(spec: &IndexConfig, data: &[Option<Input<'_>>]) -> PyResult<Arc<dyn AnyIndex>> {
+    let first_stage = match &spec.first {
+        FirstStageConfig::Kannolo(stage) => stage,
+        FirstStageConfig::External(e) => {
+            return Err(value_err(format!(
+                "kannolo.build builds kANNolo first stages; build the {:?} index with its own \
+                 library and add rescoring stages to it with kannolo.compose",
+                e.external
+            )));
+        }
+    };
     let original = data
         .first()
         .copied()
         .flatten()
         .ok_or_else(|| value_err("the first stage needs data"))?;
-    let transformed = transform_first_stage(original, &spec.first);
+    let transformed = transform_first_stage(original, first_stage);
     let first_input = transformed
         .as_ref()
         .map_or(original, |(kept, _)| kept.view());
-    let first: Arc<dyn AnyIndex> = Arc::from(build_first(first_input, &spec.first)?);
+    let first: Arc<dyn AnyIndex> = Arc::from(build_first(first_input, first_stage)?);
 
     // What the first stage leaves out, for a residual rescoring stage (validation allows only
     // one, the first). The pruned-away components come with the transform; `x - x̂` is
     // computed here.
     let dense_residual = match (&transformed, spec.rerank.first()) {
-        (None, Some(r)) if r.residual => Some(dense_rabitq_residual(original, &spec.first)?),
+        (None, Some(r)) if r.residual => Some(dense_rabitq_residual(original, first_stage)?),
         _ => None,
     };
     let residual = transformed
@@ -1605,13 +1615,18 @@ pub(crate) fn extend(
     let mut residuals: Vec<Option<OwnedInput>> = Vec::with_capacity(data.len());
     for (j, r) in spec.rerank[from_level..].iter().enumerate() {
         residuals.push(if r.residual {
-            if data[j].representation() != spec.first.representation {
+            if data[j].representation() != spec.first.representation() {
                 return Err(value_err(
                     "a residual stage takes the original collection of the first stage and \
                      computes the residual from it",
                 ));
             }
-            Some(residual_of(data[j], &spec.first)?)
+            // Validation allows residual stages only after a kANNolo first stage.
+            let first_stage = spec
+                .first
+                .kannolo("residual rescoring")
+                .map_err(value_err)?;
+            Some(residual_of(data[j], first_stage)?)
         } else {
             None
         });
@@ -1626,7 +1641,10 @@ pub(crate) fn extend(
 
 /// Reads the payloads written by `AnyIndex::write_payload`, in the same order.
 pub(crate) fn load(reader: &mut dyn Read, spec: &IndexConfig) -> PyResult<Arc<dyn AnyIndex>> {
-    let mut index: Arc<dyn AnyIndex> = Arc::from(load_first(reader, &spec.first)?);
+    let mut index: Arc<dyn AnyIndex> = Arc::from(match &spec.first {
+        FirstStageConfig::Kannolo(stage) => load_first(reader, stage)?,
+        FirstStageConfig::External(stage) => super::extension::load_external(reader, stage)?,
+    });
     for (level, r) in spec.rerank.iter().enumerate() {
         let rerank = with_encoding!(&r.encoding(), |E| load_rerank::<E>(reader))?;
         index = Arc::new(TwoStage {

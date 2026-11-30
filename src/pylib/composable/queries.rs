@@ -30,7 +30,7 @@ fn value_err(msg: impl Into<String>) -> pyo3::PyErr {
 
 /// CSR-style sparse queries: query `i` is `components[offsets[i]..offsets[i + 1]]`.
 #[derive(Clone, Copy)]
-pub(crate) struct SparseBatch<'a> {
+pub struct SparseBatch<'a> {
     pub components: &'a [u32],
     pub values: &'a [f32],
     pub offsets: &'a [usize],
@@ -39,7 +39,7 @@ pub(crate) struct SparseBatch<'a> {
 /// Multi-vector queries: query `i` is the tokens `token_offsets[i]..token_offsets[i + 1]` of
 /// `values`, each of `dim` floats.
 #[derive(Clone, Copy)]
-pub(crate) struct MultiVecBatch<'a> {
+pub struct MultiVecBatch<'a> {
     pub values: &'a [f32],
     pub token_offsets: &'a [usize],
     pub dim: usize,
@@ -48,7 +48,7 @@ pub(crate) struct MultiVecBatch<'a> {
 /// One batch of queries per representation. Each stage of an index reads the batch of its own
 /// representation, so a sparse first stage and a multi-vector rescoring stage each get theirs.
 #[derive(Clone, Copy, Default)]
-pub(crate) struct Queries<'a> {
+pub struct Queries<'a> {
     /// Row-major, `n * dim` floats.
     pub dense: Option<&'a [f32]>,
     pub sparse: Option<SparseBatch<'a>>,
@@ -56,7 +56,7 @@ pub(crate) struct Queries<'a> {
 }
 
 /// How queries for one storage layout are converted and viewed.
-pub(crate) trait QueryFormat: 'static {
+pub trait QueryFormat: 'static {
     /// The query type the index's `search` takes.
     type View<'q>;
     /// A batch converted once (component types narrowed, components sorted, ...), then viewed
@@ -69,9 +69,9 @@ pub(crate) trait QueryFormat: 'static {
 }
 
 /// Dense queries, `f32` views straight into the numpy buffer (no copy).
-pub(crate) struct DenseFormat;
+pub struct DenseFormat;
 
-pub(crate) struct DenseConvertedQueries<'a> {
+pub struct DenseConvertedQueries<'a> {
     values: &'a [f32],
     dim: usize,
 }
@@ -105,9 +105,9 @@ impl QueryFormat for DenseFormat {
 }
 
 /// Sparse queries with components of type `C`.
-pub(crate) struct SparseFormat<C>(PhantomData<C>);
+pub struct SparseFormat<C>(PhantomData<C>);
 
-pub(crate) struct SparseConvertedQueries<C> {
+pub struct SparseConvertedQueries<C> {
     components: Vec<C>,
     values: Vec<f32>,
     offsets: Vec<usize>,
@@ -212,10 +212,10 @@ where
 
 /// Multi-vector queries, `f32` token views straight into the numpy buffer.
 #[cfg(feature = "multivec")]
-pub(crate) struct MultiVecFormat;
+pub struct MultiVecFormat;
 
 #[cfg(feature = "multivec")]
-pub(crate) struct MultiVecConvertedQueries<'a> {
+pub struct MultiVecConvertedQueries<'a> {
     values: &'a [f32],
     token_offsets: &'a [usize],
     dim: usize,

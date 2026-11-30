@@ -16,7 +16,7 @@ use crate::graph::neighbors::MAX_NEIGHBORS_PER_NODE;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub(crate) enum Representation {
+pub enum Representation {
     Dense,
     Sparse,
     Multivector,
@@ -24,7 +24,7 @@ pub(crate) enum Representation {
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub(crate) enum Metric {
+pub enum Metric {
     L2,
     Ip,
     /// Late interaction: the sum over query tokens of the best inner product with any
@@ -34,7 +34,7 @@ pub(crate) enum Metric {
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub(crate) enum ComponentType {
+pub enum ComponentType {
     U16,
     U32,
 }
@@ -174,10 +174,81 @@ pub(crate) struct RerankConfig {
     pub residual: bool,
 }
 
+/// A first stage built and stored by another library (for example a Seismic or tachiom index)
+/// and plugged in through [`super::extension`].
+///
+/// The config holds only what kANNolo needs to compose the stage: the representation and metric
+/// of its queries and scores. `params` belongs to the library that registered `external`.
+/// kANNolo stores it in the file header and passes it back to that library's loader.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExternalStageConfig {
+    /// The name the first stage's library registered (see
+    /// [`super::extension::register_external_first_stage`]).
+    pub external: String,
+    pub representation: Representation,
+    pub metric: Metric,
+    /// Sparse only: the integer type of the component ids.
+    #[serde(default)]
+    pub component_type: Option<ComponentType>,
+    /// Owned by the external library: whatever its loader needs to read the stage back.
+    #[serde(default)]
+    pub params: serde_json::Value,
+}
+
+/// The first stage of an index: one of kANNolo's own, or an external one.
+///
+/// In JSON, an external first stage is the object with an `"external"` key; every other object
+/// is a kANNolo stage. Files written before external stages existed therefore read unchanged.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(untagged)]
+pub(crate) enum FirstStageConfig {
+    Kannolo(StageConfig),
+    External(ExternalStageConfig),
+}
+
+impl<'de> Deserialize<'de> for FirstStageConfig {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::Error;
+        // Dispatch on the `external` key. Deserializing with `#[serde(untagged)]` would report only
+        // "data did not match any variant", which hides what is wrong with a kANNolo stage.
+        let value = serde_json::Value::deserialize(deserializer)?;
+        if value.get("external").is_some() {
+            serde_json::from_value(value)
+                .map(Self::External)
+                .map_err(D::Error::custom)
+        } else {
+            serde_json::from_value(value)
+                .map(Self::Kannolo)
+                .map_err(D::Error::custom)
+        }
+    }
+}
+
+impl FirstStageConfig {
+    pub(crate) fn representation(&self) -> Representation {
+        match self {
+            Self::Kannolo(s) => s.representation,
+            Self::External(e) => e.representation,
+        }
+    }
+
+    /// The kANNolo stage, or an error naming what needs one.
+    pub(crate) fn kannolo(&self, what: &str) -> Result<&StageConfig, String> {
+        match self {
+            Self::Kannolo(s) => Ok(s),
+            Self::External(e) => Err(format!(
+                "{what} needs a kANNolo first stage, but this index's first stage is {:?}",
+                e.external
+            )),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct IndexConfig {
-    pub first: StageConfig,
+    pub first: FirstStageConfig,
     #[serde(default)]
     pub rerank: Vec<RerankConfig>,
 }
@@ -397,9 +468,12 @@ impl IndexConfig {
     /// Rejects every combination the bindings do not compile. The dispatch in `build_load` relies
     /// on this having run: it never sees a combination rejected here.
     pub(crate) fn validate(&self) -> Result<(), String> {
-        let first = &self.first;
+        let first = match &self.first {
+            FirstStageConfig::Kannolo(first) => first,
+            FirstStageConfig::External(e) => return self.validate_external(e),
+        };
         first.encoding().validate()?;
-        self.validate_index()?;
+        self.validate_index(first)?;
 
         if let Some(TransformConfig::L1Prune { percent }) = &first.transform {
             if first.representation != Representation::Sparse {
@@ -417,15 +491,50 @@ impl IndexConfig {
                 .validate()
                 .map_err(|e| format!("rescoring stage {}: {e}", i + 1))?;
             if r.residual {
-                self.validate_residual(i, r)
+                self.validate_residual(first, i, r)
                     .map_err(|e| format!("rescoring stage {} (residual): {e}", i + 1))?;
             }
         }
         Ok(())
     }
 
-    fn validate_index(&self) -> Result<(), String> {
-        let first = &self.first;
+    /// An external first stage: its representation, metric and component type must make sense
+    /// together; its library checks its own `params`. No rescoring stage can be residual, since
+    /// kANNolo cannot tell what the external stage leaves out.
+    fn validate_external(&self, e: &ExternalStageConfig) -> Result<(), String> {
+        if e.external.is_empty() {
+            return Err("an external first stage needs the name of its library".into());
+        }
+        // Reuse the encoding checks with an encoder every representation accepts, so the
+        // representation, metric and component type rules stay in one place.
+        let plain = EncoderConfig::Plain {
+            dtype: ValueDtype::F32,
+        };
+        EncodingConfig {
+            representation: e.representation,
+            metric: e.metric,
+            component_type: e.component_type,
+            encoder: &plain,
+        }
+        .validate()
+        .map_err(|err| format!("external first stage {:?}: {err}", e.external))?;
+        for (i, r) in self.rerank.iter().enumerate() {
+            r.encoding()
+                .validate()
+                .map_err(|e| format!("rescoring stage {}: {e}", i + 1))?;
+            if r.residual {
+                return Err(format!(
+                    "rescoring stage {}: residual rescoring needs a kANNolo first stage, but this \
+                     index's first stage is {:?}",
+                    i + 1,
+                    e.external
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_index(&self, first: &StageConfig) -> Result<(), String> {
         match &first.index {
             IndexStructureConfig::Flat => Ok(()),
             IndexStructureConfig::Hnsw {
@@ -516,8 +625,12 @@ impl IndexConfig {
         }
     }
 
-    fn validate_residual(&self, i: usize, r: &RerankConfig) -> Result<(), String> {
-        let first = &self.first;
+    fn validate_residual(
+        &self,
+        first: &StageConfig,
+        i: usize,
+        r: &RerankConfig,
+    ) -> Result<(), String> {
         if i != 0 {
             return Err("only the first rescoring stage can store residuals".into());
         }

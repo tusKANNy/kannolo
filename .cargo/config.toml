@@ -1,0 +1,10 @@
+# Builds from this directory compile for the CPU of the machine that runs the build, so that a
+# source build (`cargo build`, `maturin develop`, or `pip install` from the source distribution)
+# uses every SIMD extension the CPU has. Without it, rustc targets the oldest CPUs of the platform;
+# on x86_64 that disables AVX2, FMA and F16C, and f16 and 4-bit RaBitQ search are about 30 times
+# slower.
+#
+# The result runs only on CPUs with the same extensions. Builds meant for other machines, such as
+# the published wheels, set RUSTFLAGS, which replaces these flags.
+[build]
+rustflags = ["-C", "target-cpu=native"]

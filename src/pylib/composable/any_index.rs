@@ -58,7 +58,7 @@ use super::queries::{Queries, QueryFormat};
 
 /// Keyword arguments of `search`. Each index takes what applies to it and rejects the rest.
 #[derive(Clone, Default)]
-pub(crate) struct SearchArgs {
+pub struct SearchArgs {
     pub ef_search: Option<usize>,
     pub early_exit_threshold: Option<f32>,
     pub query_bits: Option<u32>,
@@ -68,10 +68,13 @@ pub(crate) struct SearchArgs {
     pub acorn_gamma: Option<bool>,
     /// One entry per rescoring stage, in order.
     pub rerank: Vec<RerankArgs>,
+    /// The search parameters of an external first stage (see [`super::extension`]), as given to
+    /// `Index.search(first_stage_params=...)`. kANNolo's own first stages reject them.
+    pub first_stage_params: Option<serde_json::Value>,
 }
 
 #[derive(Clone, Default)]
-pub(crate) struct RerankArgs {
+pub struct RerankArgs {
     pub k_candidates: usize,
     /// Candidate pruning: drop candidates whose first-stage score is not within a factor
     /// `alpha` of the `k`-th one.
@@ -178,6 +181,12 @@ impl Accepts {
         if args.nprobe.is_some() && !self.nprobe {
             return Err(value_err("nprobe applies to IVF first stages"));
         }
+        if args.first_stage_params.is_some() {
+            return Err(value_err(
+                "first_stage_params applies to external first stages (such as a Seismic or \
+                 tachiom index); use the keyword arguments of this kANNolo first stage",
+            ));
+        }
         Ok(())
     }
 }
@@ -219,7 +228,7 @@ where
 }
 
 /// Flattened search results: `n_queries * k` distances and ids, padded with `inf` / `-1`.
-pub(crate) struct SearchResults {
+pub struct SearchResults {
     pub n_queries: usize,
     pub k: usize,
     pub distances: Vec<f32>,
@@ -227,7 +236,14 @@ pub(crate) struct SearchResults {
 }
 
 /// What the Python class needs from any index, for any type parameters.
-pub(crate) trait AnyIndex: Send + Sync {
+///
+/// It is also the interface of an external first stage (see [`super::extension`]). Another
+/// library implements it for its own index, and kANNolo composes that index with rescoring
+/// stages as it does its own indexes. Such an implementation needs only the required methods:
+/// filtered search and ACORN-γ default to "not supported".
+pub trait AnyIndex: Send + Sync {
+    /// The `k` best results of every query in `queries`, run on `num_threads` threads (0: every
+    /// core, 1: serially; see [`run_queries`]).
     fn search(
         &self,
         queries: &Queries<'_>,
@@ -238,21 +254,30 @@ pub(crate) trait AnyIndex: Send + Sync {
     /// The `k` nearest neighbors that `filter` allows (ACORN on HNSW, an exact scan on Flat).
     fn search_filtered(
         &self,
-        queries: &Queries<'_>,
-        k: usize,
-        args: &SearchArgs,
-        filter: &Filter<'_>,
-        num_threads: usize,
-    ) -> PyResult<SearchResults>;
+        _queries: &Queries<'_>,
+        _k: usize,
+        _args: &SearchArgs,
+        _filter: &Filter<'_>,
+        _num_threads: usize,
+    ) -> PyResult<SearchResults> {
+        Err(value_err(FILTER_UNSUPPORTED))
+    }
     /// Builds (or rebuilds) the ACORN-γ neighbor lists of the first stage.
-    fn build_acorn_gamma(&self, gamma: usize) -> PyResult<()>;
-    fn has_acorn_gamma(&self) -> bool;
+    fn build_acorn_gamma(&self, _gamma: usize) -> PyResult<()> {
+        Err(value_err(ACORN_GAMMA_UNSUPPORTED))
+    }
+    fn has_acorn_gamma(&self) -> bool {
+        false
+    }
     /// Whether a score `d` of this index is within relaxation `alpha` of `threshold`, under
     /// the index's own metric (candidate pruning of the stage after it).
     fn within_relaxation(&self, d: f32, threshold: f32, alpha: f32) -> bool;
     fn n_elements(&self) -> usize;
     fn dim(&self) -> usize;
     fn space_usage_bytes(&self) -> usize;
+    /// Writes the index, to be read back by the loader of its kind: kANNolo's own, or the one an
+    /// external library registered. The loader must consume exactly these bytes, because the
+    /// rescoring stages follow in the same stream.
     fn write_payload(&self, writer: &mut dyn Write) -> Result<(), String>;
 }
 
@@ -263,18 +288,21 @@ fn bincode_config() -> impl bincode::config::Config {
         .with_little_endian()
 }
 
-pub(crate) fn read_payload<I: DeserializeOwned>(mut reader: &mut dyn Read) -> Result<I, String> {
+/// Reads a value written by [`write_payload`].
+pub fn read_payload<I: DeserializeOwned>(mut reader: &mut dyn Read) -> Result<I, String> {
     bincode::serde::decode_from_std_read(&mut reader, bincode_config()).map_err(|e| format!("{e}"))
 }
 
-fn write_payload<I: Serialize>(value: &I, mut writer: &mut dyn Write) -> Result<(), String> {
+/// Writes `value` as `vectorium::IndexSerializer` does (bincode, fixed-width little-endian
+/// integers), the format of every payload of a saved index.
+pub fn write_payload<I: Serialize>(value: &I, mut writer: &mut dyn Write) -> Result<(), String> {
     bincode::serde::encode_into_std_write(value, &mut writer, bincode_config())
         .map(|_| ())
         .map_err(|e| format!("{e}"))
 }
 
 /// Runs `one` over `0..n`, serially, on the global pool, or on a pool of `num_threads`.
-fn run_queries<T: Send>(
+pub fn run_queries<T: Send>(
     n: usize,
     num_threads: usize,
     one: impl Fn(usize) -> T + Sync + Send,
@@ -292,7 +320,7 @@ fn run_queries<T: Send>(
 }
 
 /// Packs per-query `(score, id)` lists into padded flat arrays.
-fn pack(per_query: Vec<Vec<(f32, VectorId)>>, k: usize) -> SearchResults {
+pub fn pack(per_query: Vec<Vec<(f32, VectorId)>>, k: usize) -> SearchResults {
     let n_queries = per_query.len();
     let mut out = SearchResults {
         n_queries,

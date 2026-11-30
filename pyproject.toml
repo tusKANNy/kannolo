@@ -4,9 +4,9 @@ build-backend = "maturin"
 
 [project]
 name = "kannolo"
-version = "0.18.1"
+version = "0.19.0"
 description = "Python interface for the kANNolo library"
-requires-python = ">=3.9"
+requires-python = ">=3.10"
 classifiers = [
     "Programming Language :: Rust",
     "Programming Language :: Python :: Implementation :: CPython",

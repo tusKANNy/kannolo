@@ -5,6 +5,9 @@ on:
     tags:
       - 'v*'
 
+env:
+  PYTHON_VERSIONS: 3.10 3.11 3.12 3.13 3.14
+
 jobs:
   build-linux:
     name: Build wheels on Linux
@@ -20,11 +23,35 @@ jobs:
         with:
           maturin-version: latest
           command: build
-          args: --release -o dist -i 3.10 3.11 3.12 3.13
+          # manylinux_2_28 (glibc 2.28: RHEL 8, Ubuntu 20.04, Debian 10 and later) ships CPython 3.10-3.14.
+          manylinux: 2_28
+          args: --release -o dist -i ${{ env.PYTHON_VERSIONS }}
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
           name: wheels-linux
+          path: dist/
+
+  build-linux-aarch64:
+    name: Build wheels on Linux ARM64
+    # A native ARM64 runner. NEON is part of the ARM64 baseline. The explicit flags replace the
+    # `target-cpu=native` of .cargo/config.toml, which would tie the wheels to the runner's CPU.
+    runs-on: ubuntu-24.04-arm
+    env:
+      RUSTFLAGS: "-C target-cpu=generic"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: PyO3/maturin-action@v1
+        with:
+          maturin-version: latest
+          command: build
+          target: aarch64
+          manylinux: 2_28
+          args: --release -o dist -i ${{ env.PYTHON_VERSIONS }}
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: wheels-linux-aarch64
           path: dist/
 
   build-macos:
@@ -36,18 +63,27 @@ jobs:
           # AVX2+FMA+F16C for Intel Macs (Haswell / 2013+); F16C needed for f16 distance kernel
           - target: x86_64-apple-darwin
             rustflags: "-C target-feature=+avx2,+fma,+f16c"
-          # Apple Silicon — NEON is always on by default, no extra flags needed
+          # Apple silicon: NEON is part of the baseline. apple-m1 is the target's default CPU, set
+          # explicitly to replace the `target-cpu=native` of .cargo/config.toml.
           - target: aarch64-apple-darwin
-            rustflags: ""
+            rustflags: "-C target-cpu=apple-m1"
     env:
       RUSTFLAGS: ${{ matrix.rustflags }}
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: |
+            3.10
+            3.11
+            3.12
+            3.13
+            3.14
       - uses: PyO3/maturin-action@v1
         with:
           maturin-version: latest
           command: build
-          args: --release -o dist -i 3.10 3.11 3.12 3.13 --target ${{ matrix.target }}
+          args: --release -o dist -i ${{ env.PYTHON_VERSIONS }} --target ${{ matrix.target }}
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -71,7 +107,7 @@ jobs:
 
   publish:
     name: Publish to PyPI
-    needs: [build-linux, build-macos, build-sdist]
+    needs: [build-linux, build-linux-aarch64, build-macos, build-sdist]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4

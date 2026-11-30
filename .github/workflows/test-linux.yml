@@ -7,11 +7,24 @@ on:
     branches: [ main, develop ]
 
 jobs:
+  rust-tests:
+    name: Rust tests
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v4
+
+    # The toolchain comes from rust-toolchain.toml: rustup installs the pinned nightly on first use.
+    - name: Install Rust
+      uses: dtolnay/rust-toolchain@nightly
+
+    - name: Rust tests
+      run: cargo test --release
+
   test-linux:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        python-version: ["3.10", "3.11", "3.12", "3.13"]
+        python-version: ["3.10", "3.11", "3.12", "3.13", "3.14"]
     
     steps:
     - uses: actions/checkout@v4
@@ -28,7 +41,7 @@ jobs:
       run: RUSTFLAGS="-C target-cpu=x86-64 -C target-feature=-avx,-avx2" cargo build --release
     
     - name: Test Rust build (baseline x86-64)
-      run: cargo build --release
+      run: RUSTFLAGS="-C target-cpu=x86-64" cargo build --release
     
     - name: Test Rust build (native optimization)
       run: RUSTFLAGS="-C target-cpu=native" cargo build --release

@@ -6,4 +6,4 @@
 #![allow(clippy::too_many_arguments)]
 
 mod composable;
-pub use composable::{ComposedIndex, build_profile, compiled_features, validate_spec};
+pub use composable::{ComposedIndex, build_profile, compiled_features, extension, validate_spec};

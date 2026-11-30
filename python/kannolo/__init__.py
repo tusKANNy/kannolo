@@ -15,6 +15,7 @@ from .composable import (
     Blocked,
     Dense,
     DotPacking8,
+    External,
     FixedPoint,
     Flat,
     Index,
@@ -32,6 +33,7 @@ from .composable import (
     compiled_features,
     compose,
     load,
+    register_first_stage,
 )
 
 __all__ = [
@@ -49,6 +51,7 @@ __all__ = [
     "Flat",
     "HNSW",
     "IVF",
+    "External",
     "L1Prune",
     "Rerank",
     "IndexSpec",
@@ -58,6 +61,7 @@ __all__ = [
     "check",
     "compiled_features",
     "compose",
+    "register_first_stage",
     "build_profile",
 ]
 

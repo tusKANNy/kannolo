@@ -1879,14 +1879,36 @@ mod permute_compress_tests {
             .collect()
     }
 
-    /// Asserts two result sets are equivalent *as answers*: identical distance at every rank,
-    /// with the identity at that rank free to differ.
+    /// The largest difference, in units in the last place, between two `f32` scores that still
+    /// count as the same distance.
+    const MAX_ULPS: u32 = 4;
+
+    /// Whether `a` and `b` are within [`MAX_ULPS`] of each other.
+    ///
+    /// Distances are not bit-reproducible across graph backends. The kernels use algebraic
+    /// (fast-math) float operations, and the compiler inlines them into each backend's search
+    /// loop. The compiler may reassociate the reduction differently in each copy, so the same
+    /// distance can differ in its last bits between two backends.
+    fn within_ulps(a: f32, b: f32) -> bool {
+        if a == b {
+            return true;
+        }
+        if a.is_sign_negative() != b.is_sign_negative() || !a.is_finite() || !b.is_finite() {
+            return false;
+        }
+        a.to_bits().abs_diff(b.to_bits()) <= MAX_ULPS
+    }
+
+    /// Asserts two result sets are equivalent *as answers*: the same distance at every rank, up
+    /// to [`MAX_ULPS`], with the identity at that rank free to differ.
     ///
     /// Comparing `(distance, id)` pairs instead would assert something reordering does not
-    /// promise. When two database vectors are exactly equidistant from the query, which one
-    /// enters the top-k is decided by the order the search reaches them, and that order follows
-    /// the node numbering — which reordering exists to change. The answer is equally good either
-    /// way, so the distance sequence is the invariant and the identities are not.
+    /// promise. When two database vectors are equidistant from the query, which one enters the
+    /// top-k is decided by the order the search reaches them, and that order follows the node
+    /// numbering, which reordering exists to change. The same holds for vectors whose distances
+    /// differ only in their last bits, which can swap ranks between backends (see
+    /// [`within_ulps`]). The answer is equally good either way, so the distance sequence is the
+    /// invariant and the identities are not.
     fn assert_results_equivalent(
         tag: &str,
         baseline: &[Vec<(SquaredEuclideanDistance, usize)>],
@@ -1899,9 +1921,12 @@ mod permute_compress_tests {
                 b.iter().map(|(d, _)| d.distance()).collect(),
                 o.iter().map(|(d, _)| d.distance()).collect(),
             );
-            assert_eq!(
-                b_dists, o_dists,
-                "{tag}: query {q} returned different distances"
+            assert!(
+                b_dists
+                    .iter()
+                    .zip(&o_dists)
+                    .all(|(&x, &y)| within_ulps(x, y)),
+                "{tag}: query {q} returned different distances\n  baseline: {b_dists:?}\n  {tag}: {o_dists:?}"
             );
         }
     }
@@ -2004,10 +2029,10 @@ mod permute_compress_tests {
             .to_string();
         let fixed: HNSW<TestDataset, Graph<FixedDegreeNeighbors>> = build_fixed_test_hnsw(n, dim);
         let fixed_before = run_queries(&fixed, dim, 5);
-        assert_eq!(
-            baseline, fixed_before,
-            "fixed backend must reproduce the plain build's results"
-        );
+        // A different backend than `plain`: distances may differ in their last bits, so compare
+        // as answers (see `assert_results_equivalent`). The round trips below compare a backend
+        // with itself and stay exact.
+        assert_results_equivalent("fixed", &baseline, &fixed_before);
         fixed.save_index(&p).unwrap();
         let loaded: HNSW<TestDataset, Graph<FixedDegreeNeighbors>> =
             IndexSerializer::load_index(&p).unwrap();

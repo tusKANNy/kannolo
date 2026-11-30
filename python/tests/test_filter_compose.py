@@ -280,3 +280,27 @@ if __name__ == "__main__":
         if name.startswith("test_"):
             fn()
             print(f"ok  {name}")
+
+
+def test_multivector_directory_input():
+    """A directory with vectors.npy and doclens.npy (the layout tachiom reads) builds the same
+    index as the arrays, as a first stage and as rescoring data."""
+    tokens = np.concatenate(MV)
+    with tempfile.TemporaryDirectory() as tmp:
+        np.save(os.path.join(tmp, "vectors.npy"), tokens.astype(np.float16))
+        np.save(os.path.join(tmp, "doclens.npy"), np.array([len(d) for d in MV], dtype=np.int32))
+        np.save(os.path.join(tmp, "token_ids.npy"), np.zeros(len(tokens), dtype=np.uint32))  # ignored
+        rounded = [d.astype(np.float16).astype(np.float32) for d in MV]
+        from_dir = kannolo.build(tmp, encoder=kannolo.Plain("f16"), index=kannolo.Flat())
+        from_arrays = kannolo.build(rounded, encoder=kannolo.Plain("f16"), index=kannolo.Flat())
+        assert isinstance(from_dir.spec.representation, kannolo.MultiVector)
+        np.testing.assert_array_equal(results(from_dir, MV_Q)[1], results(from_arrays, MV_Q)[1])
+
+        sparse = kannolo.build(SPARSE, index=kannolo.Flat(), rerank=kannolo.Rerank(kannolo.Plain("f16"), data=tmp))
+        reference = kannolo.build(SPARSE, index=kannolo.Flat(), rerank=kannolo.Rerank(kannolo.Plain("f16"), data=rounded))
+        np.testing.assert_array_equal(
+            results(sparse, SPARSE_Q, rerank_queries=MV_Q)[1], results(reference, SPARSE_Q, rerank_queries=MV_Q)[1]
+        )
+        expect_error(lambda: kannolo.build(os.path.join(tmp, "missing")), "cannot infer the representation")
+        os.remove(os.path.join(tmp, "doclens.npy"))
+        expect_error(lambda: kannolo.build(tmp), "has no doclens.npy")

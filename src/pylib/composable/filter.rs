@@ -70,7 +70,7 @@ pub(crate) const ACORN_GAMMA_UNSUPPORTED: &str =
     "ACORN-γ applies to HNSW first stages (single-stage indexes, for now)";
 
 /// Which original ids a filtered search may return.
-pub(crate) enum Filter<'a> {
+pub enum Filter<'a> {
     /// The same ids for every query: a mask over the collection.
     Shared(&'a [bool]),
     /// Ids per query, CSR-style: query `i` allows `ids[offsets[i]..offsets[i + 1]]`.

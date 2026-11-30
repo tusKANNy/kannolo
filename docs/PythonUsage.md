@@ -39,7 +39,7 @@ print(index)                  # kannolo.Index(n=10000, dim=768, Dense(), metric=
 |---|---|---|---|
 | dense | 2-D float array `(n, dim)`, or a `.npy` path | 2-D array | 1-D array |
 | sparse | `scipy.sparse` matrix, `(components, values, offsets)`, or a `.bin` (seismic) path | same | `(components, values)` |
-| multi-vector | list of `(n_tokens, dim)` arrays, or `(tokens, lengths)` | same | one `(n_tokens, dim)` array |
+| multi-vector | list of `(n_tokens, dim)` arrays, `(tokens, lengths)`, or a directory path (below) | same | one `(n_tokens, dim)` array |
 
 Sparse components need not be sorted within a vector. Repeated components are rejected. Query
 components that no indexed vector has are ignored (they cannot change an inner product).
@@ -49,6 +49,11 @@ vectors as a `u32`. Then, for each vector, it stores the number of nonzeros `n` 
 `n` components as `u32` (strictly ascending) and the `n` values as `f32`.
 `scripts/convert_npy_arrays_to_bin.py` and `scripts/convert_bin_to_npy_arrays.py` convert between
 this format and `.npy` arrays.
+
+A multi-vector directory holds two files. `vectors.npy` is one `(n_tokens, dim)` array (any float
+type) with every token of every document, in document order. `doclens.npy` holds the number of
+tokens of each document. tachiom reads the same layout, so the same directory builds both a
+kANNolo and a tachiom index.
 
 ### Options per axis
 

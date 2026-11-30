@@ -18,6 +18,11 @@ An index is described by independent choices, one per axis of the design space::
 The representation (dense, sparse or multi-vector) is inferred from the data; pass
 ``representation=`` to override it, for example ``kannolo.Sparse(components="u32")``.
 
+An index built by another library can also be the first stage. ``kannolo.compose`` adds rescoring
+stages to any object a library registered with ``kannolo.register_first_stage``; ``tuskanny``
+registers its Seismic and tachiom indexes. The ``index`` of the composed spec is then
+``kannolo.External``.
+
 A rescoring stage may use a different representation from the first stage, with its own data:
 ``rerank=kannolo.Rerank(kannolo.TwoLevelPQ(16), data=token_vectors)`` rescores the candidates of a sparse
 first stage with multi-vector MaxSim. A list of ``Rerank`` stages is a cascade.
@@ -54,6 +59,7 @@ __all__ = [
     "Flat",
     "HNSW",
     "IVF",
+    "External",
     "L1Prune",
     "Rerank",
     "IndexSpec",
@@ -63,6 +69,7 @@ __all__ = [
     "check",
     "compiled_features",
     "compose",
+    "register_first_stage",
 ]
 
 _METRICS = {"ip": "ip", "dotproduct": "ip", "l2": "l2", "euclidean": "l2", "maxsim": "maxsim"}
@@ -299,6 +306,22 @@ class IVF:
         }
 
 
+@dataclass(frozen=True)
+class External:
+    """A first stage built by another library (for example a Seismic or TACHIOM index).
+
+    :func:`build` does not build it. Build it with its own library and pass it to :func:`compose`.
+    ``name`` is the name the library registered, and ``params`` holds what its loader needs to read
+    the stage back. Both are recorded in the spec and in saved files.
+    """
+
+    name: str
+    params: Any = field(default_factory=dict, hash=False)
+
+    def __str__(self) -> str:
+        return f"External({self.name!r})"
+
+
 def _index_from(d: dict):
     d = dict(d)
     kind = d.pop("kind")
@@ -367,21 +390,31 @@ class IndexSpec:
 
     representation: _Representation
     metric: str
-    encoder: _Encoder
-    index: Union[Flat, HNSW, IVF]
+    #: ``None`` for an ``External`` first stage, which stores vectors its own way.
+    encoder: Optional[_Encoder]
+    index: Union[Flat, HNSW, IVF, External]
     transform: Optional[L1Prune] = None
     rerank: Tuple[Rerank, ...] = ()
 
     def to_json(self) -> str:
         rep = self.representation._fields()
-        first = {
-            "representation": rep["representation"],
-            "metric": self.metric,
-            "component_type": rep["component_type"],
-            "encoder": self.encoder._fields(),
-            "index": self.index._fields(),
-            "transform": self.transform._fields() if self.transform else None,
-        }
+        if isinstance(self.index, External):
+            first = {
+                "external": self.index.name,
+                "representation": rep["representation"],
+                "metric": self.metric,
+                "component_type": rep["component_type"],
+                "params": self.index.params,
+            }
+        else:
+            first = {
+                "representation": rep["representation"],
+                "metric": self.metric,
+                "component_type": rep["component_type"],
+                "encoder": self.encoder._fields(),
+                "index": self.index._fields(),
+                "transform": self.transform._fields() if self.transform else None,
+            }
         rerank = []
         for r in self.rerank:
             rr = r.representation._fields()
@@ -415,6 +448,14 @@ class IndexSpec:
             )
             for r in d.get("rerank", [])
         )
+        if "external" in f:
+            return cls(
+                representation=_representation_from(f["representation"], f.get("component_type")),
+                metric=f["metric"],
+                encoder=None,
+                index=External(f["external"], f.get("params") or {}),
+                rerank=rerank,
+            )
         return cls(
             representation=_representation_from(f["representation"], f["component_type"]),
             metric=f["metric"],
@@ -425,7 +466,10 @@ class IndexSpec:
         )
 
     def __str__(self) -> str:
-        parts = [f"{self.representation}", f"metric={self.metric!r}", f"encoder={self.encoder}", f"index={self.index}"]
+        parts = [f"{self.representation}", f"metric={self.metric!r}"]
+        if self.encoder is not None:
+            parts.append(f"encoder={self.encoder}")
+        parts.append(f"index={self.index}")
         if self.transform:
             parts.append(f"transform={self.transform}")
         for r in self.rerank:
@@ -454,6 +498,11 @@ def _check_types(encoder, index, transform, rerank):
     if not isinstance(encoder, _Encoder):
         names = ", ".join(c.__name__ for c in _ENCODERS.values())
         raise TypeError(f"encoder must be one of {names}, got {encoder!r}")
+    if isinstance(index, External):
+        raise TypeError(
+            "kannolo.build builds kANNolo first stages; build the external index with its own "
+            "library and add rescoring stages to it with kannolo.compose"
+        )
     if not isinstance(index, (Flat, HNSW, IVF)):
         raise TypeError(f"index must be kannolo.Flat(), kannolo.HNSW(...) or kannolo.IVF(...), got {index!r}")
     if transform is not None and not isinstance(transform, L1Prune):
@@ -530,15 +579,35 @@ def _is_sparse(data) -> bool:
     return isinstance(data, (tuple, list)) and len(data) == 3 and np.ndim(data[0]) == 1
 
 
+def _read_multivec_dir(path: str):
+    """``(tokens, lengths)`` from a multi-vector directory, the layout tachiom reads.
+
+    ``vectors.npy`` is an ``(N, dim)`` array with every token of every document, in document order.
+    ``doclens.npy`` holds the tokens per document. Other files in the directory (such as
+    ``token_ids.npy``) are ignored."""
+    vectors, doclens = os.path.join(path, "vectors.npy"), os.path.join(path, "doclens.npy")
+    for f in (vectors, doclens):
+        if not os.path.exists(f):
+            raise ValueError(f"{path!r} has no {os.path.basename(f)}: a multi-vector directory holds vectors.npy and doclens.npy")
+    tokens = np.load(vectors, mmap_mode="r")
+    if tokens.ndim != 2:
+        raise ValueError(f"{vectors!r} must be a 2-D array (n_tokens, dim), got shape {tokens.shape}")
+    return tokens, np.load(doclens).ravel()
+
+
 def _infer_representation(data) -> _Representation:
     if isinstance(data, (str, os.PathLike)):
+        if os.path.isdir(os.fspath(data)):
+            return MultiVector()
         ext = os.path.splitext(os.fspath(data))[1].lower()
         if ext == ".npy":
             return Dense()
         if ext == ".bin":
             return Sparse()
         raise ValueError(
-            f"cannot infer the representation of {data!r}: pass representation=kannolo.Dense() or kannolo.Sparse()"
+            f"cannot infer the representation of {data!r}: pass a .npy file (dense), a .bin file "
+            "(sparse) or a directory with vectors.npy and doclens.npy (multi-vector), or "
+            "representation="
         )
     if _is_multivec(data):
         return MultiVector()
@@ -592,7 +661,10 @@ def _descriptor(data, rep: _Representation):
             return ("npy", path), None
         if isinstance(rep, Sparse):
             return ("bin", path), None
-        raise ValueError("multi-vector data cannot be read from a file; pass arrays")
+        if not os.path.isdir(path):
+            raise ValueError(f"multi-vector data is read from a directory with vectors.npy and doclens.npy, got {path!r}")
+        vals, offs, dim = _multivec_parts(_read_multivec_dir(path))
+        return ("multivec", vals, offs, dim), None
     if isinstance(rep, Dense):
         arr = np.asarray(data, dtype=np.float32)
         if arr.ndim != 2:
@@ -807,6 +879,7 @@ class Index:
         rerank_query_bits=None,
         filter=None,
         acorn_gamma: Optional[bool] = None,
+        first_stage_params: Optional[dict] = None,
         num_threads: int = 0,
     ):
         """Returns ``(distances, ids)``.
@@ -834,6 +907,10 @@ class Index:
         of these, or a 2-D boolean array of shape ``(n_queries, len(index))``, the fastest form
         for many queries. ``acorn_gamma`` selects the ACORN-γ neighbor lists (see
         :meth:`build_acorn_gamma`) instead of ACORN-1; by default they are used once built.
+
+        ``first_stage_params`` is a dict with the search parameters of an ``External`` first stage
+        (for example ``{"query_cut": 10, "heap_factor": 0.7}`` for Seismic). Such a first stage
+        takes no ``ef_search``, ``nprobe``, ``early_exit_threshold``, ``query_bits`` or ``filter``.
 
         Missing results are padded with distance ``inf`` and id ``-1``. ``num_threads``: 0 uses
         every core, 1 runs serially, n uses n threads.
@@ -875,9 +952,12 @@ class Index:
         )
         n_queries = _batch_len(batch, spec.representation, self.dim)
         filter_arg = _filter_arg(filter, len(self), n_queries)
+        if first_stage_params is not None and not isinstance(first_stage_params, dict):
+            raise TypeError(f"first_stage_params must be a dict, got {first_stage_params!r}")
         n, dist, ids = self._inner.search(
             batches, int(k), ef_search, early_exit_threshold, query_bits, nprobe, rerank, int(num_threads),
             filter_arg, acorn_gamma,
+            json.dumps(first_stage_params) if first_stage_params is not None else None,
         )
         dist, ids = dist.reshape(n, k), ids.reshape(n, k)
         return (dist[0], ids[0]) if single else (dist, ids)
@@ -916,7 +996,8 @@ def build(
       * a 2-D float array ``(n, dim)`` (dense);
       * a scipy.sparse matrix, or a ``(components, values, offsets)`` CSR-style tuple (sparse);
       * a list of 2-D ``(n_tokens, dim)`` arrays, or ``(tokens, lengths)`` (multi-vector);
-      * a path: ``.npy`` (dense float32) or ``.bin`` (sparse, seismic format).
+      * a path: ``.npy`` (dense float32), ``.bin`` (sparse, seismic format), or a directory with
+        ``vectors.npy`` and ``doclens.npy`` (multi-vector, the layout tachiom reads).
 
     ``metric`` defaults to ``"ip"`` (``"maxsim"`` for multi-vector data), ``encoder`` to
     ``Plain()``, ``index`` to ``HNSW()``. ``transform`` (``L1Prune``) applies to the first
@@ -961,11 +1042,40 @@ def load(path) -> Index:
     return Index(_ComposedIndex.load(os.fspath(path)))
 
 
-def compose(index: Index, rerank: Union[Rerank, Sequence[Rerank]]) -> Index:
+# Adapters from objects of other libraries to a single-stage `_ComposedIndex`, by class.
+_FIRST_STAGES: dict = {}
+
+
+def register_first_stage(cls: type, adapter) -> None:
+    """Lets :func:`compose` take instances of ``cls`` (an index class of another library) as
+    first stages. ``adapter(obj)`` returns the native single-stage index wrapping ``obj``. The
+    library's native code provides the adapter; ``tuskanny``, for example, registers its Seismic
+    and tachiom indexes.
+    """
+    _FIRST_STAGES[cls] = adapter
+
+
+def _as_index(index) -> Index:
+    if isinstance(index, Index):
+        return index
+    for cls in type(index).__mro__:
+        adapter = _FIRST_STAGES.get(cls)
+        if adapter is not None:
+            return Index(adapter(index))
+    known = ", ".join(sorted(c.__qualname__ for c in _FIRST_STAGES)) or "none registered"
+    raise TypeError(
+        f"compose takes a kannolo.Index or a registered external first stage ({known}), "
+        f"got {type(index).__qualname__}"
+    )
+
+
+def compose(index, rerank: Union[Rerank, Sequence[Rerank]]) -> Index:
     """A new index: ``index`` followed by rescoring stage(s) built from in-memory data.
 
-    ``index`` is shared without copying and is left unchanged, so one built or loaded first
-    stage can be composed with several rescoring datasets. Each ``Rerank`` needs its ``data``, the collection
+    ``index`` is a ``kannolo.Index`` or an index of another library registered with
+    :func:`register_first_stage` (such as ``tuskanny``'s Seismic and tachiom indexes). It is
+    shared without copying and is left unchanged, so one built or loaded first stage can be
+    composed with several rescoring datasets. Each ``Rerank`` needs its ``data``, the collection
     in that stage's representation (the input ``build`` takes), holding the same items in the
     same order as ``index``. For ``residual=True`` it is the first stage's original collection,
     from which the residual is computed as ``build`` would.
@@ -975,6 +1085,7 @@ def compose(index: Index, rerank: Union[Rerank, Sequence[Rerank]]) -> Index:
         first = kannolo.load("sparse_hnsw.index")
         index = kannolo.compose(first, kannolo.Rerank(kannolo.Plain("f16"), data=(tokens, lengths)))
     """
+    index = _as_index(index)
     stages = _as_stages(rerank)
     if not stages:
         raise ValueError("compose needs at least one kannolo.Rerank(...) stage")

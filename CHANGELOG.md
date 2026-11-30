@@ -1,5 +1,42 @@
 # Changelog
 
+## 0.19.0
+
+Indexes from other libraries can be the first stage of a kANNolo index. tuskanny uses this to
+compose Seismic and TACHIOM indexes with kANNolo's rescoring stages.
+
+- **External first stages** (Python): `kannolo.compose(first, rerank)` also takes any object whose
+  class a library registered with `kannolo.register_first_stage(cls, adapter)`, besides a
+  `kannolo.Index`. The spec of such an index has `index=kannolo.External(name, params)` and no
+  encoder; `kannolo.build` does not build it. `Index.search(first_stage_params={...})` passes the
+  search parameters to the external first stage. After an external first stage, the kANNolo-only
+  arguments (`ef_search`, `nprobe`, `early_exit_threshold`, `query_bits`, `filter`) and residual
+  rescoring stages are rejected.
+- **Saved files**: an index with an external first stage is saved and loaded like any other. Its
+  header records the stage as `{"external": name, ...}`, and `kannolo.load` reads it with the
+  loader its library registered. Files written by earlier versions load unchanged.
+- **Rust**: the module `kannolo::pylib::extension` is the interface for these libraries. It
+  exports `AnyIndex` (filtered search and ACORN-γ default to "not supported"), the query batches
+  and formats, `SearchArgs::first_stage_params`, `ComposedIndex::from_external`, and
+  `register_external_first_stage` for the loader. `Representation`, `Metric` and `ComponentType`
+  are public.
+- **Multi-vector data from files**: `kannolo.build` (and `Rerank(data=...)`) reads a directory
+  holding `vectors.npy` (every token, `(n_tokens, dim)`, any float type) and `doclens.npy` (tokens
+  per document), the layout tachiom reads. Dense, sparse and multi-vector data can now all be given
+  in memory or as files.
+- Two HNSW tests compared distances across graph backends bit for bit. They now allow a difference
+  of a few units in the last place (ULPs). The distance kernels use algebraic float operations,
+  and the compiler may round them differently in each backend's search loop (as
+  `nightly-2026-10-16` does).
+- **Python 3.10 or newer**: Python 3.9 reached its end of life in October 2025. The wheels cover
+  Python 3.10 to 3.14, and Linux ARM64 is added to Linux x86_64 and macOS.
+- **Source builds target the local CPU**: `.cargo/config.toml` sets `-C target-cpu=native`, so
+  `cargo build`, `maturin develop` and `pip install` from the source distribution use every SIMD
+  extension of the machine that builds them. Before, a build without `RUSTFLAGS` targeted the
+  oldest x86_64 CPUs (no AVX2, FMA or F16C). The result runs only on CPUs with the same extensions;
+  the published wheels set `RUSTFLAGS`, which replaces this setting.
+- The toolchain is pinned to `nightly-2026-10-16`.
+
 ## 0.18.1
 
 - **`ef_search` may be smaller than `k`** in the HNSW search. The search explores with beam width

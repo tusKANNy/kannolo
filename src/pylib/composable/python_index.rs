@@ -26,7 +26,7 @@ use pyo3::types::{PyDict, PyTuple};
 
 use super::any_index::{AnyIndex, RerankArgs, SearchArgs};
 use super::build_load::{Input, OwnedInput};
-use super::config::IndexConfig;
+use super::config::{ExternalStageConfig, FirstStageConfig, IndexConfig};
 use super::filter::Filter;
 use super::queries::{MultiVecBatch, Queries, SparseBatch};
 
@@ -164,6 +164,21 @@ pub struct ComposedIndex {
     spec: IndexConfig,
 }
 
+impl ComposedIndex {
+    /// See [`ComposedIndex::from_external`] (in `extension`, which owns the public API).
+    pub(super) fn from_external_parts(
+        first: Arc<dyn AnyIndex>,
+        stage: ExternalStageConfig,
+    ) -> PyResult<Self> {
+        let spec = IndexConfig {
+            first: FirstStageConfig::External(stage),
+            rerank: Vec::new(),
+        };
+        spec.validate().map_err(value_err)?;
+        Ok(Self { inner: first, spec })
+    }
+}
+
 #[pymethods]
 impl ComposedIndex {
     /// `data` holds one descriptor per stage (see `PythonInput`): the first stage's data, then each
@@ -246,7 +261,10 @@ impl ComposedIndex {
     /// - `("per_query", ids, offsets)`: the ids each query may return, CSR-style.
     ///
     /// Returns `(n_queries, distances, ids)`, the arrays flattened to `n_queries * k`.
-    #[pyo3(signature = (queries, k, ef_search, early_exit_threshold, query_bits, nprobe, rerank, num_threads, filter=None, acorn_gamma=None))]
+    ///
+    /// `first_stage_params` is the JSON of a dict with the search parameters of an external first
+    /// stage. kANNolo's own first stages take the keyword arguments above.
+    #[pyo3(signature = (queries, k, ef_search, early_exit_threshold, query_bits, nprobe, rerank, num_threads, filter=None, acorn_gamma=None, first_stage_params=None))]
     fn search(
         &self,
         py: Python<'_>,
@@ -260,7 +278,30 @@ impl ComposedIndex {
         num_threads: usize,
         filter: Option<Bound<'_, PyTuple>>,
         acorn_gamma: Option<bool>,
+        first_stage_params: Option<&str>,
     ) -> PyResult<SearchOutput> {
+        if let FirstStageConfig::External(e) = &self.spec.first {
+            let kannolo_only = [
+                ("ef_search", ef_search.is_some()),
+                ("early_exit_threshold", early_exit_threshold.is_some()),
+                ("query_bits", query_bits.is_some()),
+                ("nprobe", nprobe.is_some()),
+                ("filter", filter.is_some()),
+            ];
+            if let Some((name, _)) = kannolo_only.iter().find(|(_, given)| *given) {
+                return Err(value_err(format!(
+                    "{name} applies to kANNolo first stages; this index's first stage is an \
+                     external {:?} index, which takes its parameters in first_stage_params",
+                    e.external
+                )));
+            }
+        }
+        let first_stage_params = first_stage_params
+            .map(|json| {
+                serde_json::from_str::<serde_json::Value>(json)
+                    .map_err(|e| value_err(format!("first_stage_params: {e}")))
+            })
+            .transpose()?;
         if rerank.len() > self.spec.rerank.len() {
             return Err(value_err(format!(
                 "k_candidates, alpha, beta or rerank_query_bits were given for {} rescoring \
@@ -324,6 +365,7 @@ impl ComposedIndex {
             query_bits,
             nprobe,
             acorn_gamma,
+            first_stage_params,
             rerank: rerank
                 .into_iter()
                 .map(|(k_candidates, alpha, beta, query_bits)| RerankArgs {
